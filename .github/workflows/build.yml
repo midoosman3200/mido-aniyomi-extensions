@@ -1,0 +1,91 @@
+name: Build and publish extension
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+
+      - name: Decode signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::KEYSTORE_BASE64 secret is missing. Add the signing secrets before publishing."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/keystore.jks"
+
+      - name: Run unit tests
+        run: gradle :app:testDebugUnitTest --no-daemon
+
+      - name: Build release APK
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/keystore.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle :app:assembleRelease --no-daemon
+
+      - name: Prepare repository files
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -oP 'extVersionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
+          echo "Extension version: $VERSION"
+          mkdir -p repo/apk repo/icon
+          cp app/build/outputs/apk/release/app-release.apk "repo/apk/aniyomi-ar.midowitanime-v${VERSION}.apk"
+          echo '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' | base64 -d \
+            > "repo/icon/eu.kanade.tachiyomi.animeextension.ar.midowitanime.png"
+          python3 scripts/generate-index.py --apk-dir repo/apk --out-dir repo
+          echo "--- index.min.json ---"
+          cat repo/index.min.json
+          # Verify the index version matches the APK file name.
+          python3 - "$VERSION" <<'PY'
+          import json, sys
+          version = sys.argv[1]
+          index = json.load(open("repo/index.min.json", encoding="utf-8"))
+          entry = index[0]
+          assert entry["version"] == version, (entry["version"], version)
+          assert entry["apk"] == f"aniyomi-ar.midowitanime-v{version}.apk", entry["apk"]
+          assert entry["name"] == "Aniyomi: Mido Wit Anime", entry["name"]
+          assert entry["sources"][0]["name"] == "Mido Wit Anime"
+          print("Index verification OK:", entry["name"], entry["version"], "code", entry["code"])
+          PY
+
+      - name: Publish to repo branch
+        run: |
+          set -euo pipefail
+          cd repo
+          git init -q
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -q --orphan repo
+          git add -A
+          git commit -q -m "Publish Mido Wit Anime extension"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" repo
