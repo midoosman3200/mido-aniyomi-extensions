@@ -58,7 +58,7 @@ class MidoWitAnime : AnimeHttpSource() {
     }
 
     private fun document(response: Response): Document {
-        val body = response.body.string()
+        val body = response.body?.string().orEmpty()
         return Jsoup.parse(body, baseUrl)
     }
 
