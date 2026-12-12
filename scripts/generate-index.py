@@ -88,6 +88,19 @@ def main():
     with open(os.path.join(args.out_dir, "index.min.json"), "w", encoding="utf-8") as f:
         json.dump(index, f, ensure_ascii=False, separators=(",", ":"))
         f.write("\n")
+    # Newer forks (Animiru/Anikku, Mihon 0.20+) read repo.json next to
+    # index.min.json and reject the repo without the signing fingerprint.
+    repo_meta = {
+        "meta": {
+            "name": "Mido Extensions",
+            "shortName": "Mido",
+            "website": "https://github.com/midoosman3200/mido-aniyomi-extensions",
+            "signingKeyFingerprint": "e709b798bf93f5fae67d5693752830b9597a04577066d361071f311fd494752b",
+        }
+    }
+    with open(os.path.join(args.out_dir, "repo.json"), "w", encoding="utf-8") as f:
+        json.dump(repo_meta, f, ensure_ascii=False, indent=2)
+        f.write("\n")
 
     print(f"Wrote index for {EXT_NAME} v{version_name} (code {version_code})")
     print(f"APK: {apk_name}")
