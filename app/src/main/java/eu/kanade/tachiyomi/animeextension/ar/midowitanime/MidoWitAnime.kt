@@ -321,7 +321,7 @@ class MidoWitAnime : AnimeHttpSource() {
     }
 
     override suspend fun getVideoList(hoster: Hoster): List<Video> {
-        if (!hoster.lazy && hoster.videoList.isNotEmpty()) return hoster.videoList
+        if (!hoster.lazy && !hoster.videoList.isNullOrEmpty()) return hoster.videoList.orEmpty()
         val streams = resolveEmbedStreams(hoster.hosterUrl, "$baseUrl/", depth = 0)
         if (streams.isEmpty()) {
             throw Exception(
