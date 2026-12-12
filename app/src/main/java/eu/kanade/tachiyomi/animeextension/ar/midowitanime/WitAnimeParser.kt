@@ -596,6 +596,15 @@ object WitAnimeParser {
         "sendvid", "filelions", "vidguard", "supervideo", "waaw",
         "wolfstream", "streamvid", "vidhidepro", "filefactory", "gofile",
         "streamhub", "vidstream", "embedsito", "playhydrax", "abyss",
+        "yonaplay", "dotplay", "hgcloud", "hglink", "videa",
+        "mediafire", "wtsrv", "okcdn",
+        "mega" + ".nz", "mega" + ".io", "drive" + ".google",
+        "docs" + ".google", "mail" + ".ru",
+    )
+
+    val siteServerNames = listOf(
+        "mega", "yonaplay", "google", "yourupload", "hgcloud", "videa",
+        "videas", "mail", "mediafire", "wtsrv", "dotplay",
     )
 
     fun isKnownHoster(url: String): Boolean {
@@ -621,7 +630,8 @@ object WitAnimeParser {
         val path = pathOf(url).lowercase()
         return path.contains("/embed") || path.contains("/player") ||
             Regex("^/e/[A-Za-z0-9_-]+").containsMatchIn(path) ||
-            path.contains("/videoembed")
+            path.contains("/videoembed") || path.contains("/preview") ||
+            path.contains("/file/d/") || path.contains("/video/")
     }
 
     private val serverAttrKeys = setOf(
@@ -749,6 +759,13 @@ object WitAnimeParser {
     /** Direct streams from an embed/player page. */
     fun parseStreams(doc: Document, baseUrl: String): List<StreamEntry> {
         val streams = extractDirectStreams(doc.html(), baseUrl).toMutableList()
+        if (streams.isEmpty()) {
+            // vidhide/hgcloud/streamwish/filemoon family hides the
+            // stream inside Dean Edwards packed JS.
+            WitAnimeServers.unpackPackedJs(doc.html())?.let { unpacked ->
+                streams.addAll(extractDirectStreams(unpacked, baseUrl))
+            }
+        }
         // Some hosters hide the stream URL in a base64 blob.
         if (streams.isEmpty()) {
             for (blob in Regex("[A-Za-z0-9+/=_-]{40,}").findAll(doc.html())) {

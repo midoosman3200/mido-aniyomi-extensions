@@ -268,7 +268,19 @@ class MidoWitAnime : AnimeHttpSource() {
             throw Exception("الموقع حدّ عدد الطلبات مؤقتًا (429). انتظر قليلًا ثم حاول مرة أخرى.")
         }
         val watchUrl = response.request.url.toString()
-        val entries = WitAnimeParser.parseHosters(document(response), baseUrl, watchUrl)
+        val body = response.body?.string().orEmpty()
+        val doc = Jsoup.parse(body, baseUrl)
+        // 1) Static buttons/iframes. 2) Embedded JSON/RSC payload:
+        // server buttons load asynchronously, so the data is usually
+        // in a script payload, not in visible markup. 3) Only if both
+        // are empty, probe the site's API (few requests, once).
+        var entries = WitAnimeParser.parseHosters(doc, baseUrl, watchUrl)
+        val embedded = WitAnimeServers.parseServersFromText(body, baseUrl, watchUrl)
+        entries = (embedded + entries)
+            .distinctBy { it.name.lowercase() + "|" + it.url }
+        if (entries.isEmpty()) {
+            entries = probeServerApi(body, watchUrl)
+        }
         // Lazy hosters: resolve ONLY the server the user picks, in
         // getVideoList. Eagerly resolving every candidate in v16.2
         // fired dozens of requests and triggered HTTP 429.
@@ -289,6 +301,64 @@ class MidoWitAnime : AnimeHttpSource() {
         return hosters
     }
 
+    private fun fetchText(url: String, referer: String): String? {
+        val reqHeaders = Headers.Builder()
+            .add("Referer", referer)
+            .add("User-Agent", headers["User-Agent"] ?: "Mozilla/5.0")
+            .add("Accept", "application/json, text/html;q=0.9, */*;q=0.8")
+            .build()
+        return try {
+            client.newCall(GET(url, reqHeaders)).execute().use { response ->
+                if (!response.isSuccessful) null
+                else response.body?.string()
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Last resort when the watch HTML carries no server data: the
+     * buttons load from an API. Try, in order, API endpoints found in
+     * the page itself, the Next.js data route (if a buildId is
+     * embedded), an RSC re-fetch, then a small set of conventional
+     * endpoint shapes. Stops at the first response containing
+     * servers; at most ~8 requests, only for episodes whose HTML
+     * yielded nothing.
+     */
+    private fun probeServerApi(
+        watchHtml: String,
+        watchUrl: String,
+    ): List<WitAnimeParser.HosterEntry> {
+        val path = WitAnimeParser.pathOf(watchUrl)
+        val watch = Regex("^/watch/([^/]+)/([0-9]+(?:\\.[0-9]+)?)/?$").find(path)
+        val movie = Regex("^/watch/movie/([^/]+)/?$").find(path)
+        val slug = watch?.groupValues?.get(1) ?: movie?.groupValues?.get(1) ?: return emptyList()
+        val episode = watch?.groupValues?.get(2) ?: "1"
+        val candidates = mutableListOf<String>()
+        candidates.addAll(WitAnimeServers.apiEndpointsIn(watchHtml, baseUrl))
+        WitAnimeServers.nextBuildId(watchHtml)?.let { buildId ->
+            candidates.add("$baseUrl/_next/data/$buildId$path.json")
+        }
+        candidates.add("$watchUrl?_rsc=1")
+        candidates.addAll(
+            listOf(
+                "$baseUrl/api/watch/$slug/$episode",
+                "$baseUrl/api/episode/$slug/$episode",
+                "$baseUrl/api/anime/$slug/episodes/$episode",
+                "$baseUrl/api/servers?slug=$slug&episode=$episode",
+                "$baseUrl/api/watch?slug=$slug&episode=$episode",
+                "$baseUrl/api/episodes/$slug/$episode/servers",
+            ),
+        )
+        for (url in candidates.distinct().take(10)) {
+            val text = fetchText(url, watchUrl) ?: continue
+            val found = WitAnimeServers.parseServersFromText(text, baseUrl, watchUrl)
+            if (found.isNotEmpty()) return found
+        }
+        return emptyList()
+    }
+
     /** Resolve one embed page (max 1 nested iframe level, 2 requests). */
     private fun resolveEmbedStreams(
         embedUrl: String,
@@ -296,6 +366,26 @@ class MidoWitAnime : AnimeHttpSource() {
         depth: Int,
     ): List<WitAnimeParser.StreamEntry> {
         if (depth > 1) return emptyList()
+        // Google Drive: resolve via get_video_info, else direct download.
+        if (WitAnimeServers.isDrive(embedUrl)) {
+            val id = WitAnimeServers.driveFileId(embedUrl)
+            if (id != null) {
+                val info = fetchText(
+                    "https://drive" + ".google.com/get_video_info?docid=$id",
+                    referer,
+                )
+                val streams = info?.let { WitAnimeServers.parseDriveVideoInfo(it) }
+                    .orEmpty()
+                if (streams.isNotEmpty()) return streams
+                return listOf(
+                    WitAnimeParser.StreamEntry(
+                        "https://drive" + ".google.com/uc?export=download&id=$id",
+                        "Google",
+                        null,
+                    ),
+                )
+            }
+        }
         val embedHeaders = Headers.Builder()
             .add("Referer", referer)
             .add("User-Agent", headers["User-Agent"] ?: "Mozilla/5.0")
@@ -310,8 +400,35 @@ class MidoWitAnime : AnimeHttpSource() {
         }
         val streams = WitAnimeParser.parseStreams(doc, embedUrl)
         if (streams.isNotEmpty()) return streams
+        // mail embed: metadata JSON holds the mp4 variants.
+        if (WitAnimeServers.isMail(embedUrl)) {
+            val metaUrl = WitAnimeServers.mailMetadataUrl(doc.html())
+            if (metaUrl != null) {
+                val json = fetchText(metaUrl, embedUrl)
+                val mailStreams = json?.let { WitAnimeServers.parseMailMetadata(it) }
+                    .orEmpty()
+                if (mailStreams.isNotEmpty()) return mailStreams
+            }
+        }
         if (depth == 0) {
-            for ((nestedUrl, _) in WitAnimeParser.embedCandidates(doc, embedUrl).take(3)) {
+            // Wrapper servers (e.g. yonaplay -> dotplay) embed the real
+            // hoster in an iframe; accept any iframe src here, not only
+            // known-hoster domains.
+            val nestedUrls = LinkedHashSet<String>()
+            for (iframe in doc.select("iframe[src], iframe[data-src]")) {
+                val src = iframe.attr("src").ifBlank { iframe.attr("data-src") }
+                if (src.isNotBlank()) {
+                    nestedUrls.add(WitAnimeParser.absoluteUrl(src, embedUrl))
+                }
+            }
+            for ((candidate, _) in WitAnimeParser.embedCandidates(doc, embedUrl)) {
+                nestedUrls.add(candidate)
+            }
+            // Embedded JSON may also carry the sub-hoster embed URL.
+            for (entry in WitAnimeServers.parseServersFromText(doc.html(), embedUrl, embedUrl)) {
+                if (entry.lazy) nestedUrls.add(entry.url)
+            }
+            for (nestedUrl in nestedUrls.take(4)) {
                 if (nestedUrl == embedUrl) continue
                 val nested = resolveEmbedStreams(nestedUrl, embedUrl, depth + 1)
                 if (nested.isNotEmpty()) return nested
@@ -324,6 +441,12 @@ class MidoWitAnime : AnimeHttpSource() {
         if (!hoster.lazy && !hoster.videoList.isNullOrEmpty()) return hoster.videoList.orEmpty()
         val streams = resolveEmbedStreams(hoster.hosterUrl, "$baseUrl/", depth = 0)
         if (streams.isEmpty()) {
+            if (WitAnimeServers.isMega(hoster.hosterUrl)) {
+                throw Exception(
+                    "سيرفر Mega مشفّر ولا يعطي رابطًا مباشرًا للمشغّل. " +
+                        "جرّب سيرفرًا آخر مثل google أو hgcloud أو videa.",
+                )
+            }
             throw Exception(
                 "لم يتم العثور على روابط فيديو مباشرة في سيرفر ${hoster.hosterName}. " +
                     "جرّب سيرفرًا آخر.",

@@ -301,5 +301,95 @@ class WitAnimeParserTest {
         assertTrue(WitAnimeParser.isKnownHoster("https://streamwish.to/e/abc"))
         assertTrue(WitAnimeParser.isKnownHoster("https://ok.ru/videoembed/123"))
         assertFalse(WitAnimeParser.isKnownHoster("https://example.com/e/abc"))
+        // Servers observed on the live watch page.
+        assertTrue(WitAnimeParser.isKnownHoster("https://hgcloud.to/e/abc"))
+        assertTrue(WitAnimeParser.isKnownHoster("https://videa.hu/player?v=abc"))
+        assertTrue(WitAnimeParser.isKnownHoster("https://yourupload.com/embed/abc"))
+    }
+
+    @Test
+    fun `embedded json servers are extracted with names and quality`() {
+        val html = """
+            <html><body><div>السيرفر:</div>
+            <script id="__NEXT_DATA__" type="application/json">
+            {"props":{"pageProps":{"servers":[
+              {"name":"mega","quality":"FHD","url":"https://mega.example/embed/aaa"},
+              {"name":"google","quality":"FHD","embed":"https://drive.example/file/d/FILEID123456/preview"},
+              {"name":"hgcloud","url":"https://hgcloud.to/e/bbb"},
+              {"name":"videa","link":"https://videa.hu/player?v=ccc"},
+              {"name":"mail","src":"https://my.mail.example/video/embed/ddd"}
+            ],"poster":"https://images.witanime.site/posters/op.jpg"}}}
+            </script></body></html>
+        """.trimIndent()
+        val hosters = WitAnimeServers.parseServersFromText(html, base, "$base/watch/one-piece/1")
+        assertEquals(
+            listOf("Mega - 1080p", "Google - 1080p", "Hgcloud", "Videa", "Mail"),
+            hosters.map { it.name },
+        )
+        assertTrue(hosters.all { it.lazy })
+    }
+
+    @Test
+    fun `rsc escaped payload servers are extracted`() {
+        val payload = """self.__next_f.push([1,"{\"servers\":[{\"name\":\"yonaplay\",\"url\":\"https:\/\/yonaplay.example\/embed\/xyz\"},{\"name\":\"yourupload\",\"url\":\"https:\/\/yourupload.com\/embed\/abc\"}]}"])"""
+        val hosters = WitAnimeServers.parseServersFromText(payload, base, "$base/watch/one-piece/1")
+        assertEquals(listOf("Yonaplay", "Yourupload"), hosters.map { it.name })
+        assertEquals("https://yonaplay.example/embed/xyz", hosters[0].url)
+    }
+
+    @Test
+    fun `api json response servers are extracted`() {
+        val json = """{"episode":{"qualities":[{"quality":"HD","servers":[
+            {"server":"hgcloud","embedUrl":"https://hgcloud.to/e/zzz"},
+            {"server":"google","embedUrl":"https://drive.example/file/d/FILEID123456/preview"}
+        ]}]}}"""
+        val hosters = WitAnimeServers.parseServersFromText(json, base, "$base/watch/one-piece/1180")
+        assertEquals(2, hosters.size)
+        assertTrue(hosters[0].name.startsWith("Hgcloud"))
+    }
+
+    @Test
+    fun `packed js stream is unpacked`() {
+        // payload words: file https://cdn.example.com/v/1080p.m3u8
+        val html = """<script>eval(function(p,a,c,k,e,d){}('0:"1"',2,2,'file|https://cdn.example.com/v/1080p.m3u8'.split('|')))</script>"""
+        val unpacked = WitAnimeServers.unpackPackedJs(html)
+        assertTrue(unpacked!!.contains("https://cdn.example.com/v/1080p.m3u8"))
+        val streams = WitAnimeParser.parseStreams(doc(html), base)
+        assertEquals(1, streams.size)
+        assertEquals(1080, streams[0].quality)
+    }
+
+    @Test
+    fun `drive id and video info parsing`() {
+        assertEquals(
+            "FILEID123456",
+            WitAnimeServers.driveFileId("https://drive.example/file/d/FILEID123456/preview"),
+        )
+        val body = "status=ok&fmt_stream_map=" +
+            java.net.URLEncoder.encode(
+                "22|https://cdn.example.com/v720.mp4,18|https://cdn.example.com/v360.mp4",
+                "UTF-8",
+            )
+        val streams = WitAnimeServers.parseDriveVideoInfo(body)
+        assertEquals(listOf(720, 360), streams.map { it.quality })
+    }
+
+    @Test
+    fun `mail metadata parsing`() {
+        val json = """{"videos":[{"key":"hd","url":"https://cdn.example.com/m720.mp4"},
+            {"key":"sd","url":"https://cdn.example.com/m480.mp4"}]}"""
+        val streams = WitAnimeServers.parseMailMetadata(json)
+        assertEquals(listOf(720, 480), streams.map { it.quality })
+        val meta = WitAnimeServers.mailMetadataUrl(
+            """<script>var c={"metadataUrl":"https://my.mail.example/video/meta/123"}</script>""",
+        )
+        assertEquals("https://my.mail.example/video/meta/123", meta)
+    }
+
+    @Test
+    fun `api endpoints and build id discovery`() {
+        val html = """<script>fetch("/api/watch/servers");var b={"buildId":"abc123"}</script>"""
+        assertEquals(listOf("$base/api/watch/servers"), WitAnimeServers.apiEndpointsIn(html, base))
+        assertEquals("abc123", WitAnimeServers.nextBuildId(html))
     }
 }
