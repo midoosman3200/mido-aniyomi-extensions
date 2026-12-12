@@ -195,8 +195,8 @@ class WitAnimeParserTest {
         val html = """
             <html><body>
             <h1>One Piece الحلقة 1180</h1>
-            <iframe src="https://embed.example.com/e/abc123" title="Server 1"></iframe>
-            <div data-embed="https://player.example.net/watch/xyz">سيرفر 720p</div>
+            <iframe src="https://streamwish.to/e/abc123" title="Server 1"></iframe>
+            <div data-embed="https://filemoon.sx/e/xyz">سيرفر 720p</div>
             <script>
               var sources = [
                 {file: "https://cdn.example.com/hls/one-piece-1180-1080p.m3u8"},
@@ -215,8 +215,8 @@ class WitAnimeParserTest {
 
         val embeds = hosters.filter { it.lazy }
         assertEquals(2, embeds.size)
-        assertTrue(embeds.any { it.url == "https://embed.example.com/e/abc123" })
-        assertTrue(embeds.any { it.url == "https://player.example.net/watch/xyz" })
+        assertTrue(embeds.any { it.url == "https://streamwish.to/e/abc123" })
+        assertTrue(embeds.any { it.url == "https://filemoon.sx/e/xyz" })
 
         val download = hosters.first { it.streams.any { s -> s.url.endsWith(".mp4") } }
         assertEquals(480, download.streams[0].quality)
@@ -259,15 +259,15 @@ class WitAnimeParserTest {
     @Test
     fun `watch page finds servers in buttons onclick base64 and script json`() {
         val b64 = java.util.Base64.getEncoder()
-            .encodeToString("https://vidhost.example/embed/xyz789".toByteArray())
+            .encodeToString("https://vidhide.com/embed/xyz789".toByteArray())
         val html = """
             <html><body>
             <h1>One Piece الحلقة 1180</h1>
-            <button data-link="https://streamwish.example/e/abc" >سيرفر 1</button>
-            <button onclick="playVideo('https://dood.example/e/def456')">سيرفر 2</button>
+            <button data-link="https://streamwish.to/e/abc" >سيرفر 1</button>
+            <button onclick="playVideo('https://doodstream.com/e/def456')">سيرفر 2</button>
             <div data-embed-url="$b64">سيرفر 3</div>
             <script>
-              window.__servers = [{"name":"S4","url":"https:\/\/filemoon.example\/e\/ghi789"}];
+              window.__servers = [{"name":"S4","url":"https:\/\/filemoon.sx\/e\/ghi789"}];
             </script>
             <a href="https://facebook.com/witanime">فيسبوك</a>
             <img src="https://images.witanime.site/posters/op.jpg">
@@ -275,10 +275,31 @@ class WitAnimeParserTest {
         """.trimIndent()
         val hosters = WitAnimeParser.parseHosters(doc(html), base, "$base/watch/one-piece/1180")
         val urls = hosters.map { it.url }
-        assertTrue(urls.contains("https://streamwish.example/e/abc"))
-        assertTrue(urls.contains("https://dood.example/e/def456"))
-        assertTrue(urls.contains("https://vidhost.example/embed/xyz789"))
-        assertTrue(urls.contains("https://filemoon.example/e/ghi789"))
+        assertTrue(urls.contains("https://streamwish.to/e/abc"))
+        assertTrue(urls.contains("https://doodstream.com/e/def456"))
+        assertTrue(urls.contains("https://vidhide.com/embed/xyz789"))
+        assertTrue(urls.contains("https://filemoon.sx/e/ghi789"))
         assertFalse(urls.any { it.contains("facebook") || it.contains("images.witanime") })
+    }
+
+    @Test
+    fun `junk urls are not treated as servers`() {
+        val html = """
+            <html><body>
+            <a href="https://example.com/about">حول</a>
+            <div data-link="https://ads.example.net/banner">إعلان</div>
+            <script>var x = "https://tracker.example.org/pixel";</script>
+            <button data-link="https://uqload.com/embed-abc.html">سيرفر</button>
+            </body></html>
+        """.trimIndent()
+        val hosters = WitAnimeParser.parseHosters(doc(html), base, "$base/watch/one-piece/1")
+        assertEquals(listOf("https://uqload.com/embed-abc.html"), hosters.map { it.url })
+    }
+
+    @Test
+    fun `known hoster detection`() {
+        assertTrue(WitAnimeParser.isKnownHoster("https://streamwish.to/e/abc"))
+        assertTrue(WitAnimeParser.isKnownHoster("https://ok.ru/videoembed/123"))
+        assertFalse(WitAnimeParser.isKnownHoster("https://example.com/e/abc"))
     }
 }

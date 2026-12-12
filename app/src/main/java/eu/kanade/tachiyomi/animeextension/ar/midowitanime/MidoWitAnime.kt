@@ -75,35 +75,49 @@ class MidoWitAnime : AnimeHttpSource() {
     )
 
     // ------------------------------------------------------------------
-    // Popular (homepage most-watched section; single page)
+    // Popular / Latest
+    //
+    // Page 1 is the homepage section (most-watched / latest episodes).
+    // The site exposes no working sort parameter on /browse (sort=,
+    // order= etc. are ignored; catalogue is alphabetical, 18/page,
+    // /browse/page/<n>), so pages 2+ continue into the paginated
+    // catalogue instead of stopping at 10/12 homepage cards.
     // ------------------------------------------------------------------
 
-    override suspend fun getPopularAnime(page: Int): AnimesPage {
-        if (page > 1) return AnimesPage(emptyList(), false)
-        return super.getPopularAnime(page)
-    }
-
-    override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/", headers)
+    override fun popularAnimeRequest(page: Int): Request =
+        if (page <= 1) GET("$baseUrl/", headers) else GET(browseUrl(page - 1), headers)
 
     override fun popularAnimeParse(response: Response): AnimesPage {
-        val entries = WitAnimeParser.parsePopular(document(response), baseUrl)
-        return AnimesPage(entries.map { it.toSAnime() }, false)
+        val path = response.request.url.encodedPath
+        return if (path == "/" || path.isBlank()) {
+            val entries = WitAnimeParser.parsePopular(document(response), baseUrl)
+            AnimesPage(entries.map { it.toSAnime() }, true)
+        } else {
+            val browsePage = Regex("/browse/page/(\\d+)").find(path)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+            val result = WitAnimeParser.parseBrowsePage(document(response), baseUrl, browsePage)
+            AnimesPage(
+                result.entries.filter { it.url.startsWith("/anime/") }.map { it.toSAnime() },
+                result.hasNextPage,
+            )
+        }
     }
 
-    // ------------------------------------------------------------------
-    // Latest (homepage latest-episodes section; single page)
-    // ------------------------------------------------------------------
-
-    override suspend fun getLatestUpdates(page: Int): AnimesPage {
-        if (page > 1) return AnimesPage(emptyList(), false)
-        return super.getLatestUpdates(page)
-    }
-
-    override fun latestUpdatesRequest(page: Int): Request = GET("$baseUrl/", headers)
+    override fun latestUpdatesRequest(page: Int): Request =
+        if (page <= 1) GET("$baseUrl/", headers) else GET(browseUrl(page - 1), headers)
 
     override fun latestUpdatesParse(response: Response): AnimesPage {
-        val entries = WitAnimeParser.parseLatest(document(response), baseUrl)
-        return AnimesPage(entries.map { it.toSAnime() }, false)
+        val path = response.request.url.encodedPath
+        return if (path == "/" || path.isBlank()) {
+            val entries = WitAnimeParser.parseLatest(document(response), baseUrl)
+            AnimesPage(entries.map { it.toSAnime() }, true)
+        } else {
+            val browsePage = Regex("/browse/page/(\\d+)").find(path)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+            val result = WitAnimeParser.parseBrowsePage(document(response), baseUrl, browsePage)
+            AnimesPage(
+                result.entries.filter { it.url.startsWith("/anime/") }.map { it.toSAnime() },
+                result.hasNextPage,
+            )
+        }
     }
 
     // ------------------------------------------------------------------
@@ -250,62 +264,38 @@ class MidoWitAnime : AnimeHttpSource() {
         GET(baseUrl + episode.url, headers)
 
     override fun hosterListParse(response: Response): List<Hoster> {
+        if (response.code == 429) {
+            throw Exception("الموقع حدّ عدد الطلبات مؤقتًا (429). انتظر قليلًا ثم حاول مرة أخرى.")
+        }
         val watchUrl = response.request.url.toString()
         val entries = WitAnimeParser.parseHosters(document(response), baseUrl, watchUrl)
-        // Resolve lazy embeds eagerly (including one nested iframe level)
-        // so the app never shows hosters with no videos. Keep unresolved
-        // lazy hosters only if nothing resolved at all.
-        val resolved = mutableListOf<Hoster>()
-        val unresolved = mutableListOf<Hoster>()
-        for (entry in entries) {
-            if (!entry.lazy && entry.streams.isNotEmpty()) {
-                resolved.add(
-                    Hoster(
-                        hosterUrl = entry.url,
-                        hosterName = entry.name,
-                        videoList = entry.streams.map { it.toVideo() },
-                        lazy = false,
-                    ),
-                )
-                continue
-            }
-            val streams = resolveEmbedStreams(entry.url, watchUrl, depth = 0)
-            if (streams.isNotEmpty()) {
-                resolved.add(
-                    Hoster(
-                        hosterUrl = entry.url,
-                        hosterName = entry.name,
-                        videoList = streams.map { it.toVideo() },
-                        lazy = false,
-                    ),
-                )
-            } else {
-                unresolved.add(
-                    Hoster(
-                        hosterUrl = entry.url,
-                        hosterName = entry.name,
-                        videoList = emptyList(),
-                        lazy = true,
-                    ),
-                )
-            }
+        // Lazy hosters: resolve ONLY the server the user picks, in
+        // getVideoList. Eagerly resolving every candidate in v16.2
+        // fired dozens of requests and triggered HTTP 429.
+        val hosters = entries.take(12).map { entry ->
+            Hoster(
+                hosterUrl = entry.url,
+                hosterName = entry.name,
+                videoList = entry.streams.map { it.toVideo() },
+                lazy = entry.lazy,
+            )
         }
-        val result = if (resolved.isNotEmpty()) resolved else unresolved
-        if (result.isEmpty()) {
+        if (hosters.isEmpty()) {
             throw Exception(
                 "لم يتم العثور على سيرفرات مشاهدة في صفحة الحلقة. " +
                     "قد يكون الموقع غيّر طريقة تحميل السيرفرات، وتحتاج الإضافة إلى تحديث.",
             )
         }
-        return result
+        return hosters
     }
 
+    /** Resolve one embed page (max 1 nested iframe level, 2 requests). */
     private fun resolveEmbedStreams(
         embedUrl: String,
         referer: String,
         depth: Int,
     ): List<WitAnimeParser.StreamEntry> {
-        if (depth > 2) return emptyList()
+        if (depth > 1) return emptyList()
         val embedHeaders = Headers.Builder()
             .add("Referer", referer)
             .add("User-Agent", headers["User-Agent"] ?: "Mozilla/5.0")
@@ -320,12 +310,26 @@ class MidoWitAnime : AnimeHttpSource() {
         }
         val streams = WitAnimeParser.parseStreams(doc, embedUrl)
         if (streams.isNotEmpty()) return streams
-        for ((nestedUrl, _) in WitAnimeParser.embedCandidates(doc, embedUrl)) {
-            if (nestedUrl == embedUrl) continue
-            val nested = resolveEmbedStreams(nestedUrl, embedUrl, depth + 1)
-            if (nested.isNotEmpty()) return nested
+        if (depth == 0) {
+            for ((nestedUrl, _) in WitAnimeParser.embedCandidates(doc, embedUrl).take(3)) {
+                if (nestedUrl == embedUrl) continue
+                val nested = resolveEmbedStreams(nestedUrl, embedUrl, depth + 1)
+                if (nested.isNotEmpty()) return nested
+            }
         }
         return emptyList()
+    }
+
+    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+        if (!hoster.lazy && hoster.videoList.isNotEmpty()) return hoster.videoList
+        val streams = resolveEmbedStreams(hoster.hosterUrl, "$baseUrl/", depth = 0)
+        if (streams.isEmpty()) {
+            throw Exception(
+                "لم يتم العثور على روابط فيديو مباشرة في سيرفر ${hoster.hosterName}. " +
+                    "جرّب سيرفرًا آخر.",
+            )
+        }
+        return streams.map { it.toVideo() }
     }
 
     override fun videoListRequest(hoster: Hoster): Request =

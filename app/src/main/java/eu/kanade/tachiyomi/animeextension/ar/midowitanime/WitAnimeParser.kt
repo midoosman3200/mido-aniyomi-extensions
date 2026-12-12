@@ -357,6 +357,10 @@ object WitAnimeParser {
         // "label: value" or "label value" inside a single element.
         for (element in doc.allElements) {
             if (element.children().size > 3) continue
+            // Skip containers wrapping the episode list etc.: aggregating
+            // their text is O(n^2) on 1200-episode pages. Metadata rows
+            // are leaf-ish (label + value), never deep trees.
+            if (element.children().any { it.children().size > 3 }) continue
             val text = element.text().replace(Regex("\\s+"), " ").trim()
             if (text.length > 160) continue
             for (label in metadataLabels) {
@@ -485,17 +489,12 @@ object WitAnimeParser {
             if (slug != null && epSlug != slug) continue
             if (path in byUrl) continue
             val number = match.groupValues[2].toFloatOrNull() ?: continue
-            // Filler marker may sit next to the link inside its card, but
-            // never borrow it from a neighbouring episode's card.
-            val parent = anchor.parent()
-            val parentText = if (parent != null &&
-                parent.select("a[href]").count { watchPathRegex.containsMatchIn(pathOf(it.attr("href"))) } <= 1
-            ) {
-                parent.text()
-            } else {
-                ""
-            }
-            val filler = (anchor.text() + " " + parentText).contains("فيلر")
+            // Filler marker is inside the anchor text itself
+            // ("الحلقة 54 فيلر"). Do NOT scan the parent container:
+            // long series put 1200+ anchors in one container, so a
+            // per-episode parent scan is O(n^2) and timed out in-app,
+            // showing no episodes at all for e.g. One Piece.
+            val filler = (anchor.text() + " " + anchor.attr("title")).contains("فيلر")
             val name = buildString {
                 append("الحلقة ")
                 append(formatEpisodeNumber(number))
@@ -587,34 +586,54 @@ object WitAnimeParser {
             .toList()
     }
 
+    /** Hosts that actually serve embeds on Arabic anime sites. */
+    private val knownHosterHints = listOf(
+        "streamwish", "filemoon", "vidhide", "dood", "mp4upload", "ok.ru",
+        "vk.com", "vkvideo", "sibnet", "uqload", "voe", "streamtape",
+        "mixdrop", "upstream", "fembed", "vidcloud", "rabbitstream",
+        "megacloud", "mycloud", "luluvid", "lulustream", "earnvid",
+        "vidmoly", "dropload", "vidoza", "netu", "hqq", "yourupload",
+        "sendvid", "filelions", "vidguard", "supervideo", "waaw",
+        "wolfstream", "streamvid", "vidhidepro", "filefactory", "gofile",
+        "streamhub", "vidstream", "embedsito", "playhydrax", "abyss",
+    )
+
+    fun isKnownHoster(url: String): Boolean {
+        val host = try { URI(url).host.orEmpty().lowercase() } catch (e: Exception) { "" }
+        return knownHosterHints.any { host.contains(it) }
+    }
+
     private fun isPlausibleEmbed(url: String, baseUrl: String): Boolean {
         val lower = url.lowercase()
         if (lower.contains(".m3u8") || lower.contains(".mp4") || lower.contains(".mkv")) return false
-        if (lower.contains(".jpg") || lower.contains(".png") || lower.contains(".webp") ||
-            lower.contains(".gif") || lower.contains(".svg") || lower.contains(".css") ||
-            lower.contains(".js") || lower.contains(".woff")
-        ) return false
+        if (Regex("\\.(jpg|png|webp|gif|svg|css|js|woff2?|ico)(\\?|$)").containsMatchIn(lower)) return false
         val host = try { URI(url).host.orEmpty().lowercase() } catch (e: Exception) { "" }
         val baseHost = try { URI(baseUrl).host.orEmpty().lowercase() } catch (e: Exception) { "" }
         if (host.isBlank()) return false
         if (host == baseHost || host.endsWith(".$baseHost")) {
-            // Same-site player/embed endpoints are plausible; normal pages are not.
-            return listOf("/embed", "/player", "/stream", "/video", "/watch/").any { lower.contains(it) } &&
+            return listOf("/embed", "/player", "/stream", "/video").any { lower.contains(it) } &&
                 !watchPathRegex.containsMatchIn(pathOf(url)) && !watchMoviePathRegex.containsMatchIn(pathOf(url))
         }
-        val blocked = listOf(
-            "google", "facebook", "twitter", "x.com", "instagram", "telegram",
-            "whatsapp", "a-ads", "doubleclick", "googlesyndication", "cloudflare",
-            "w3.org", "schema.org", "gravatar", "youtube.com/channel", "discord",
-        )
-        if (blocked.any { host.contains(it) || lower.contains(it) }) return false
-        return true
+        // Targeted only: known video hosters, or an obvious embed path.
+        // The previous any-URL sweep resolved dozens of junk links
+        // eagerly and triggered HTTP 429 from the site/hosters.
+        if (isKnownHoster(url)) return true
+        val path = pathOf(url).lowercase()
+        return path.contains("/embed") || path.contains("/player") ||
+            Regex("^/e/[A-Za-z0-9_-]+").containsMatchIn(path) ||
+            path.contains("/videoembed")
     }
 
+    private val serverAttrKeys = setOf(
+        "src", "href", "data-link", "data-embed", "data-embed-url",
+        "data-url", "data-src", "data-video", "data-server", "value",
+        "onclick", "data-href",
+    )
+
     fun embedCandidates(doc: Document, baseUrl: String): List<Pair<String, String>> {
-        // (url, nearby label text)
         val result = LinkedHashMap<String, String>()
         fun add(raw: String, label: String) {
+            if (result.size >= 12) return
             val decoded = try {
                 URLDecoder.decode(raw.trim(), "UTF-8")
             } catch (e: Exception) {
@@ -624,6 +643,7 @@ object WitAnimeParser {
             decodeMaybeBase64(decoded)?.let { candidates.addAll(urlsInText(it)) }
             candidates.addAll(urlsInText(decoded))
             for (candidate in candidates) {
+                if (result.size >= 12) return
                 val value = when {
                     candidate.startsWith("//") -> "https:$candidate"
                     candidate.startsWith("/") -> absoluteUrl(candidate, baseUrl)
@@ -635,40 +655,28 @@ object WitAnimeParser {
                 }
             }
         }
-        // Any element/attribute: server buttons on Arabic sites commonly use
-        // data-link, data-embed-url, onclick, value, data-id+url, etc.
-        for (element in doc.allElements) {
+        // Iframes and server buttons only — not every element/attribute.
+        for (element in doc.select("iframe[src], iframe[data-src], button, a[href], [data-link], [data-embed], [data-embed-url], [data-url], [data-video], [data-server]")) {
             val label = element.attr("title").ifBlank {
                 element.ownText().trim().take(60)
-            }.ifBlank {
-                element.parent()?.ownText()?.trim()?.take(60).orEmpty()
             }
             for (attr in element.attributes()) {
                 val key = attr.key.lowercase()
-                if (key == "class" || key == "style" || key == "alt") continue
+                if (key !in serverAttrKeys) continue
                 val value = attr.value.trim()
                 if (value.isBlank()) continue
-                if (value.contains("http") || value.startsWith("//") ||
-                    key.startsWith("data-") || key == "onclick" || key == "value" ||
-                    key == "src" || key == "href" || key == "action"
-                ) {
-                    add(value, label)
-                }
+                add(value, label)
             }
         }
-        // URLs embedded in scripts / JSON blobs (server lists load dynamically).
+        // Script/JSON blobs: only known-hoster or embed-shaped URLs.
         for (script in doc.select("script")) {
-            for (url in urlsInText(script.html())) {
-                if (isPlausibleEmbed(url, baseUrl)) {
-                    result.putIfAbsent(url, "")
-                }
-            }
-            // Escaped iframe markup inside JSON strings.
+            if (result.size >= 12) break
             val unescaped = script.html().replace("\\u003c", "<").replace("\\u003e", ">")
                 .replace("\\\"", "\"").replace("\\/", "/")
             for (url in urlsInText(unescaped)) {
                 if (isPlausibleEmbed(url, baseUrl)) {
                     result.putIfAbsent(url, "")
+                    if (result.size >= 12) break
                 }
             }
         }
@@ -741,6 +749,14 @@ object WitAnimeParser {
     /** Direct streams from an embed/player page. */
     fun parseStreams(doc: Document, baseUrl: String): List<StreamEntry> {
         val streams = extractDirectStreams(doc.html(), baseUrl).toMutableList()
+        // Some hosters hide the stream URL in a base64 blob.
+        if (streams.isEmpty()) {
+            for (blob in Regex("[A-Za-z0-9+/=_-]{40,}").findAll(doc.html())) {
+                val decoded = decodeMaybeBase64(blob.value) ?: continue
+                streams.addAll(extractDirectStreams(decoded, baseUrl))
+                if (streams.isNotEmpty()) break
+            }
+        }
         for (element in doc.select("video[src], video source[src], source[src]")) {
             val src = element.attr("src").trim()
             if (src.isBlank()) continue
