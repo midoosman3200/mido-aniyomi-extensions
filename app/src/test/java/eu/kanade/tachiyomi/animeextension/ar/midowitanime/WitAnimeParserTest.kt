@@ -1,0 +1,246 @@
+package eu.kanade.tachiyomi.animeextension.ar.midowitanime
+
+import org.jsoup.Jsoup
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class WitAnimeParserTest {
+
+    private val base = "https://witanime.site"
+
+    private fun doc(html: String) = Jsoup.parse(html, base)
+
+    private val homepage = """
+        <html><body>
+        <div class="hero">
+          <a href="/anime/hero-show"><img src="https://images.witanime.site/banners/hero.jpg" alt="Hero Show"></a>
+        </div>
+        <h2>الأكثر مشاهدة / حلقات</h2>
+        <div>
+          <a href="/watch/one-piece/1180"><img src="https://images.witanime.site/posters/one-piece.jpg" alt="One Piece">One Piece الحلقة 1180</a>
+          <a href="/watch/naruto/220"><img src="https://images.witanime.site/posters/naruto.jpg" alt="Naruto">Naruto الحلقة 220</a>
+        </div>
+        <h2>أحدث الحلقات</h2>
+        <div>
+          <a href="/watch/one-piece/1180"><img src="https://images.witanime.site/posters/one-piece.jpg" alt="One Piece">1 One Piece الحلقة 1180 9.10</a>
+          <a href="/watch/jujutsu-kaisen/47"><img src="https://images.witanime.site/posters/jjk.jpg" alt="Jujutsu Kaisen">Jujutsu Kaisen الحلقة 47</a>
+          <a href="/watch/one-piece/1179"><img src="https://images.witanime.site/posters/one-piece.jpg" alt="One Piece">One Piece الحلقة 1179</a>
+        </div>
+        <h2>أحدث الأفلام</h2>
+        <div>
+          <a href="/movie/some-movie"><img src="https://images.witanime.site/posters/movie.jpg" alt="Some Movie">Some Movie</a>
+        </div>
+        <h2>أكثر الأنميات مشاهدة / كل الأوقات</h2>
+        <div>
+          <a href="/anime/one-piece"><img src="https://images.witanime.site/posters/one-piece.jpg" alt="One Piece">1 One Piece 9.10</a>
+          <a href="/anime/naruto"><img src="https://images.witanime.site/banners/naruto-wide.jpg" alt="Naruto">2 Naruto 8.50</a>
+          <a href="/anime/bleach"><img data-src="https://images.witanime.site/posters/bleach.jpg" alt="Bleach">3 Bleach</a>
+        </div>
+        <h2>أكثر الأفلام مشاهدة</h2>
+        <div>
+          <a href="/movie/popular-movie"><img src="https://images.witanime.site/posters/pm.jpg" alt="Popular Movie">Popular Movie</a>
+        </div>
+        </body></html>
+    """.trimIndent()
+
+    @Test
+    fun `popular comes from most watched anime section and rejects banners`() {
+        val entries = WitAnimeParser.parsePopular(doc(homepage), base)
+        assertEquals(listOf("/anime/one-piece", "/anime/naruto", "/anime/bleach"), entries.map { it.url })
+        assertEquals("One Piece", entries[0].title)
+        assertEquals("https://images.witanime.site/posters/one-piece.jpg", entries[0].thumbnailUrl)
+        // Naruto card only has a wide banner: cover must be null, not the banner.
+        assertNull(entries[1].thumbnailUrl)
+        // Lazy-loaded poster via data-src is picked up.
+        assertEquals("https://images.witanime.site/posters/bleach.jpg", entries[2].thumbnailUrl)
+    }
+
+    @Test
+    fun `latest maps watch links to anime entries deduped by slug`() {
+        val entries = WitAnimeParser.parseLatest(doc(homepage), base)
+        assertEquals(listOf("/anime/one-piece", "/anime/jujutsu-kaisen"), entries.map { it.url })
+        assertEquals("One Piece", entries[0].title)
+        assertEquals("Jujutsu Kaisen", entries[1].title)
+    }
+
+    private val detailsPage = """
+        <html><head><title>One Piece | WitAnime</title></head><body>
+        <div class="hero"><img src="https://images.witanime.site/banners/one-piece-wide.jpg"></div>
+        <img src="https://images.witanime.site/posters/one-piece.jpg" alt="One Piece">
+        <h1>One Piece</h1>
+        <div>One Piece: Wan Pisu</div>
+        <div>TV مستمر 9.10</div>
+        <p>قصة قصيرة.</p>
+        <p>يبحر مونكي دي لوفي مع طاقمه في البحار بحثًا عن الكنز الأسطوري ون بيس ليصبح ملك القراصنة،
+        ويواجهون في طريقهم أعداء أقوياء وجزرًا غريبة ومغامرات لا تنتهي في عالم واسع مليء بالأسرار.</p>
+        <div><span>الاستوديو</span><span>Toei Animation</span></div>
+        <div><span>البلد</span><span>اليابان</span></div>
+        <div><span>المصدر</span><span>مانجا</span></div>
+        <div><span>الحلقات</span><span>1180</span></div>
+        <div><span>السنة</span><span>1999</span></div>
+        <div>الأنواع: أكشن، مغامرات، كوميديا</div>
+        <div>التصنيف العمري: +13</div>
+        <div class="episodes">
+          <a href="/watch/one-piece/1">الحلقة 1</a>
+          <a href="/watch/one-piece/2">الحلقة 2 فيلر</a>
+          <a href="/watch/one-piece/1022.5">الحلقة 1022.5</a>
+          <a href="/watch/one-piece/1180">الحلقة 1180</a>
+        </div>
+        <div class="episodes-duplicate">
+          <a href="/watch/one-piece/1">1</a>
+          <a href="/watch/one-piece/2">2</a>
+          <a href="/watch/one-piece/1022.5">1022.5</a>
+          <a href="/watch/one-piece/1180">1180</a>
+        </div>
+        </body></html>
+    """.trimIndent()
+
+    @Test
+    fun `details prefer poster over banner and parse status genres synopsis`() {
+        val details = WitAnimeParser.parseDetails(doc(detailsPage), base)
+        assertEquals("One Piece", details.title)
+        assertEquals("https://images.witanime.site/posters/one-piece.jpg", details.thumbnailUrl)
+        assertEquals(WitAnimeParser.STATUS_ONGOING, details.status)
+        assertEquals("أكشن, مغامرات, كوميديا", details.genre)
+        assertEquals("Toei Animation", details.author)
+        assertTrue(details.description!!.contains("مونكي دي لوفي"))
+    }
+
+    @Test
+    fun `completed status is parsed`() {
+        val html = detailsPage.replace("TV مستمر 9.10", "TV مكتمل 7.80")
+        val details = WitAnimeParser.parseDetails(doc(html), base)
+        assertEquals(WitAnimeParser.STATUS_COMPLETED, details.status)
+    }
+
+    @Test
+    fun `episodes dedupe by href keep fractional and filler descending`() {
+        val episodes = WitAnimeParser.parseEpisodes(doc(detailsPage), base, "/anime/one-piece")
+        assertEquals(4, episodes.size)
+        assertEquals(listOf(1180f, 1022.5f, 2f, 1f), episodes.map { it.number })
+        assertEquals("الحلقة 1022.5", episodes[1].name)
+        assertTrue(episodes[2].filler)
+        assertEquals("الحلقة 2 فيلر", episodes[2].name)
+        assertFalse(episodes[0].filler)
+    }
+
+    @Test
+    fun `episodes handle 1200 duplicated entries`() {
+        val links = StringBuilder()
+        for (i in 1..1201) {
+            links.append("""<a href="/watch/big-show/$i">الحلقة $i</a>""")
+        }
+        for (i in 1..1201) {
+            links.append("""<a href="/watch/big-show/$i">$i</a>""")
+        }
+        val html = "<html><body><h1>Big Show</h1>$links</body></html>"
+        val episodes = WitAnimeParser.parseEpisodes(doc(html), base, "/anime/big-show")
+        assertEquals(1201, episodes.size)
+        assertEquals(1201f, episodes.first().number)
+        assertEquals(1f, episodes.last().number)
+    }
+
+    @Test
+    fun `movie details produce a single movie episode`() {
+        val episodes = WitAnimeParser.parseEpisodes(doc(detailsPage), base, "/movie/some-movie")
+        assertEquals(1, episodes.size)
+        assertEquals("/watch/movie/some-movie", episodes[0].url)
+        assertEquals("الفيلم", episodes[0].name)
+    }
+
+    @Test
+    fun `browse page parses entries and next page`() {
+        val cards = (1..18).joinToString("") { i ->
+            """<a href="/anime/show-$i"><img src="https://images.witanime.site/posters/$i.jpg" alt="Show $i">Show $i</a>"""
+        }
+        val html = """
+            <html><body>$cards
+            <nav>
+              <a href="/browse/page/1">1</a>
+              <a href="/browse/page/2">2</a>
+              <a href="/browse/page/115">115</a>
+              <a href="/browse/page/2">التالي</a>
+            </nav></body></html>
+        """.trimIndent()
+        val page1 = WitAnimeParser.parseBrowsePage(doc(html), base, 1)
+        assertEquals(18, page1.entries.size)
+        assertTrue(page1.hasNextPage)
+        val last = WitAnimeParser.parseBrowsePage(doc(html), base, 115)
+        assertFalse(last.hasNextPage)
+    }
+
+    @Test
+    fun `slugify and search matching`() {
+        assertEquals("one-piece", WitAnimeParser.slugify("One Piece"))
+        assertEquals("jujutsu-kaisen-2nd-season", WitAnimeParser.slugify("  Jujutsu Kaisen: 2nd Season! "))
+        assertEquals("", WitAnimeParser.slugify("ون بيس"))
+
+        val html = """
+            <html><body>
+            <a href="/anime/one-piece"><img src="https://images.witanime.site/posters/op.jpg" alt="One Piece">One Piece</a>
+            <a href="/anime/naruto"><img src="https://images.witanime.site/posters/n.jpg" alt="Naruto">Naruto</a>
+            </body></html>
+        """.trimIndent()
+        val results = WitAnimeParser.parseSearchResults(doc(html), base, "one piece")
+        assertEquals(listOf("/anime/one-piece"), results.map { it.url })
+        // A response with no matching results must be rejected entirely.
+        assertTrue(WitAnimeParser.parseSearchResults(doc(html), base, "bleach").isEmpty())
+    }
+
+    @Test
+    fun `watch page extracts direct streams and embed hosters`() {
+        val html = """
+            <html><body>
+            <h1>One Piece الحلقة 1180</h1>
+            <iframe src="https://embed.example.com/e/abc123" title="Server 1"></iframe>
+            <div data-embed="https://player.example.net/watch/xyz">سيرفر 720p</div>
+            <script>
+              var sources = [
+                {file: "https://cdn.example.com/hls/one-piece-1180-1080p.m3u8"},
+                {file: "https:\/\/cdn.example.com\/hls\/one-piece-1180-720p.m3u8?token=abc"}
+              ];
+            </script>
+            <a href="https://dl.example.com/files/ep1180-480p.mp4">تحميل 480p</a>
+            </body></html>
+        """.trimIndent()
+        val hosters = WitAnimeParser.parseHosters(doc(html), base, "$base/watch/one-piece/1180")
+
+        val direct = hosters.first { it.streams.any { s -> s.url.endsWith("1080p.m3u8") } }
+        assertFalse(direct.lazy)
+        assertEquals(listOf(1080, 720), direct.streams.map { it.quality })
+        assertTrue(direct.streams[1].url.contains("token=abc"))
+
+        val embeds = hosters.filter { it.lazy }
+        assertEquals(2, embeds.size)
+        assertTrue(embeds.any { it.url == "https://embed.example.com/e/abc123" })
+        assertTrue(embeds.any { it.url == "https://player.example.net/watch/xyz" })
+
+        val download = hosters.first { it.streams.any { s -> s.url.endsWith(".mp4") } }
+        assertEquals(480, download.streams[0].quality)
+    }
+
+    @Test
+    fun `embed page streams are extracted with quality`() {
+        val html = """
+            <html><body>
+            <video src="https://cdn2.example.com/v/movie-720p.mp4"></video>
+            <script>var u = "https://cdn2.example.com/v/movie-1080p.m3u8";</script>
+            </body></html>
+        """.trimIndent()
+        val streams = WitAnimeParser.parseStreams(doc(html), base)
+        assertEquals(listOf(1080, 720), streams.map { it.quality })
+    }
+
+    @Test
+    fun `cover acceptance rejects banners`() {
+        assertNull(WitAnimeParser.acceptableCover("https://images.witanime.site/banners/x.jpg"))
+        assertEquals(
+            "https://images.witanime.site/posters/x.jpg",
+            WitAnimeParser.acceptableCover("https://images.witanime.site/posters/x.jpg"),
+        )
+        assertNull(WitAnimeParser.acceptableCover(null))
+    }
+}

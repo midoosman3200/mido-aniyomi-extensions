@@ -1,0 +1,295 @@
+package eu.kanade.tachiyomi.animeextension.ar.midowitanime
+
+import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
+import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.SAnime
+import eu.kanade.tachiyomi.animesource.model.SEpisode
+import eu.kanade.tachiyomi.animesource.model.Video
+import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.await
+import okhttp3.Headers
+import okhttp3.Request
+import okhttp3.Response
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import java.net.URLEncoder
+
+/**
+ * Mido Wit Anime — an Aniyomi (extensions-lib 16) source for
+ * https://witanime.site/, written from scratch.
+ *
+ * Verified from page structure: homepage popular/latest sections,
+ * /browse catalogue pagination, details pages (poster cover, status,
+ * genres, synopsis), full episode lists including fractional and
+ * filler episodes, and movie pages.
+ *
+ * Not yet verified live: the site's search endpoint (no search form
+ * was present in fetched page text) and watch-page servers (they load
+ * dynamically). Search therefore uses a multi-strategy approach that
+ * only accepts responses containing query-matching results, and video
+ * extraction is generic (direct streams + embed pages). Both need a
+ * live in-app test.
+ */
+class MidoWitAnime : AnimeHttpSource() {
+
+    override val name = "Mido Wit Anime"
+    override val baseUrl = "https://witanime.site"
+    override val lang = "ar"
+    override val supportsLatest = true
+
+    override fun headersBuilder(): Headers.Builder = super.headersBuilder()
+        .add(
+            "User-Agent",
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+        )
+        .add("Referer", "$baseUrl/")
+
+    // ------------------------------------------------------------------
+    // Mapping helpers
+    // ------------------------------------------------------------------
+
+    private fun WitAnimeParser.AnimeEntry.toSAnime(): SAnime = SAnime.create().apply {
+        url = this@toSAnime.url
+        title = this@toSAnime.title
+        thumbnail_url = this@toSAnime.thumbnailUrl
+    }
+
+    private fun document(response: Response): Document {
+        val body = response.body.string()
+        return Jsoup.parse(body, baseUrl)
+    }
+
+    private fun videoHeaders(): Headers = Headers.Builder()
+        .add("Referer", "$baseUrl/")
+        .add("User-Agent", headers["User-Agent"] ?: "Mozilla/5.0")
+        .build()
+
+    private fun WitAnimeParser.StreamEntry.toVideo(): Video = Video(
+        videoUrl = url,
+        videoTitle = title,
+        resolution = quality,
+        headers = videoHeaders(),
+    )
+
+    // ------------------------------------------------------------------
+    // Popular (homepage most-watched section; single page)
+    // ------------------------------------------------------------------
+
+    override suspend fun getPopularAnime(page: Int): AnimesPage {
+        if (page > 1) return AnimesPage(emptyList(), false)
+        return super.getPopularAnime(page)
+    }
+
+    override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/", headers)
+
+    override fun popularAnimeParse(response: Response): AnimesPage {
+        val entries = WitAnimeParser.parsePopular(document(response), baseUrl)
+        return AnimesPage(entries.map { it.toSAnime() }, false)
+    }
+
+    // ------------------------------------------------------------------
+    // Latest (homepage latest-episodes section; single page)
+    // ------------------------------------------------------------------
+
+    override suspend fun getLatestUpdates(page: Int): AnimesPage {
+        if (page > 1) return AnimesPage(emptyList(), false)
+        return super.getLatestUpdates(page)
+    }
+
+    override fun latestUpdatesRequest(page: Int): Request = GET("$baseUrl/", headers)
+
+    override fun latestUpdatesParse(response: Response): AnimesPage {
+        val entries = WitAnimeParser.parseLatest(document(response), baseUrl)
+        return AnimesPage(entries.map { it.toSAnime() }, false)
+    }
+
+    // ------------------------------------------------------------------
+    // Search
+    //
+    // Blank query browses the catalogue (/browse, /browse/page/<n>).
+    // For a real query the site's search endpoint is unverified, so we
+    // try, in order: a direct slug guess (/anime/<slug>, /movie/<slug>),
+    // then candidate search endpoints, accepting a response only when it
+    // contains results that actually match the query.
+    // ------------------------------------------------------------------
+
+    private fun browseUrl(page: Int): String =
+        if (page <= 1) "$baseUrl/browse" else "$baseUrl/browse/page/$page"
+
+    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+        return if (query.isBlank()) {
+            GET(browseUrl(page), headers)
+        } else {
+            // Placeholder candidate; getSearchAnime does the real work.
+            GET("$baseUrl/?s=${URLEncoder.encode(query, "UTF-8")}", headers)
+        }
+    }
+
+    override fun searchAnimeParse(response: Response): AnimesPage {
+        val path = response.request.url.encodedPath
+        val page = Regex("/browse/page/(\\d+)").find(path)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+        val result = WitAnimeParser.parseBrowsePage(document(response), baseUrl, page)
+        return AnimesPage(result.entries.map { it.toSAnime() }, result.hasNextPage)
+    }
+
+    override suspend fun getSearchAnime(
+        page: Int,
+        query: String,
+        filters: AnimeFilterList,
+    ): AnimesPage {
+        if (query.isBlank()) return super.getSearchAnime(page, query, filters)
+        if (page > 1) return AnimesPage(emptyList(), false)
+
+        // (a) Direct slug guess.
+        val slug = WitAnimeParser.slugify(query)
+        if (slug.isNotBlank()) {
+            for (prefix in listOf("anime", "movie")) {
+                val entry = tryDirectSlug("/$prefix/$slug")
+                if (entry != null) return AnimesPage(listOf(entry.toSAnime()), false)
+            }
+        }
+
+        // (b) Candidate search endpoints, verified by matching results.
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val candidates = listOf(
+            "$baseUrl/?s=$encoded",
+            "$baseUrl/search?q=$encoded",
+            "$baseUrl/search?query=$encoded",
+            "$baseUrl/browse?search=$encoded",
+            "$baseUrl/browse?q=$encoded",
+            "$baseUrl/anime?search=$encoded",
+        )
+        for (url in candidates) {
+            val entries = try {
+                client.newCall(GET(url, headers)).await().use { response ->
+                    if (!response.isSuccessful) {
+                        emptyList()
+                    } else {
+                        WitAnimeParser.parseSearchResults(document(response), baseUrl, query)
+                    }
+                }
+            } catch (e: Exception) {
+                emptyList()
+            }
+            if (entries.isNotEmpty()) {
+                return AnimesPage(entries.map { it.toSAnime() }, false)
+            }
+        }
+
+        // Nothing verified: return empty rather than unrelated results.
+        return AnimesPage(emptyList(), false)
+    }
+
+    private suspend fun tryDirectSlug(path: String): WitAnimeParser.AnimeEntry? {
+        return try {
+            client.newCall(GET(baseUrl + path, headers)).await().use { response ->
+                if (!response.isSuccessful) return null
+                val doc = document(response)
+                val details = WitAnimeParser.parseDetails(doc, baseUrl)
+                if (details.title.isBlank()) return null
+                WitAnimeParser.AnimeEntry(path, details.title, details.thumbnailUrl)
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Details
+    // ------------------------------------------------------------------
+
+    override fun animeDetailsRequest(anime: SAnime): Request =
+        GET(baseUrl + anime.url, headers)
+
+    override fun animeDetailsParse(response: Response): SAnime {
+        val details = WitAnimeParser.parseDetails(document(response), baseUrl)
+        return SAnime.create().apply {
+            title = details.title
+            thumbnail_url = details.thumbnailUrl
+            description = details.description
+            genre = details.genre
+            status = details.status
+            author = details.author
+            initialized = true
+        }
+    }
+
+    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+        val parsed = super.getAnimeDetails(anime)
+        // Never replace a good browsing poster with a wide banner or null.
+        val parsedCover = WitAnimeParser.acceptableCover(parsed.thumbnail_url)
+        parsed.thumbnail_url = parsedCover
+            ?: WitAnimeParser.acceptableCover(anime.thumbnail_url)
+        if (parsed.title.isBlank()) parsed.title = anime.title
+        parsed.url = anime.url
+        return parsed
+    }
+
+    // ------------------------------------------------------------------
+    // Episodes
+    // ------------------------------------------------------------------
+
+    override fun episodeListRequest(anime: SAnime): Request =
+        GET(baseUrl + anime.url, headers)
+
+    override fun episodeListParse(response: Response): List<SEpisode> {
+        val detailsPath = response.request.url.encodedPath
+        val episodes = WitAnimeParser.parseEpisodes(document(response), baseUrl, detailsPath)
+        return episodes.map { entry ->
+            SEpisode.create().apply {
+                url = entry.url
+                name = entry.name
+                episode_number = entry.number
+                fillermark = entry.filler
+            }
+        }
+    }
+
+    override fun seasonListParse(response: Response): List<SAnime> {
+        // Seasons/specials are separate /anime/ entries on this site.
+        return emptyList()
+    }
+
+    // ------------------------------------------------------------------
+    // Hosters / videos (generic extraction; needs live verification)
+    // ------------------------------------------------------------------
+
+    override fun hosterListRequest(episode: SEpisode): Request =
+        GET(baseUrl + episode.url, headers)
+
+    override fun hosterListParse(response: Response): List<Hoster> {
+        val watchUrl = response.request.url.toString()
+        val entries = WitAnimeParser.parseHosters(document(response), baseUrl, watchUrl)
+        if (entries.isEmpty()) {
+            throw Exception(
+                "لم يتم العثور على سيرفرات مشاهدة في صفحة الحلقة. " +
+                    "قد يكون الموقع غيّر طريقة تحميل السيرفرات، وتحتاج الإضافة إلى تحديث.",
+            )
+        }
+        return entries.map { entry ->
+            Hoster(
+                hosterUrl = entry.url,
+                hosterName = entry.name,
+                videoList = entry.streams.map { it.toVideo() },
+                lazy = entry.lazy,
+            )
+        }
+    }
+
+    override fun videoListRequest(hoster: Hoster): Request =
+        GET(hoster.hosterUrl, headers)
+
+    override fun videoListParse(response: Response, hoster: Hoster): List<Video> {
+        val streams = WitAnimeParser.parseStreams(document(response), baseUrl)
+        if (streams.isEmpty()) {
+            throw Exception(
+                "لم يتم العثور على روابط فيديو مباشرة في سيرفر ${hoster.hosterName}. " +
+                    "جرّب سيرفرًا آخر.",
+            )
+        }
+        return streams.map { it.toVideo() }
+    }
+}
