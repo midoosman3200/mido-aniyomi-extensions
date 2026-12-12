@@ -202,7 +202,10 @@ object WitAnimeParser {
         var inSection = false
         for (element in doc.allElements) {
             val tag = element.tagName()
-            if (tag in listOf("h1", "h2", "h3", "h4")) {
+            // Only top-level headings delimit homepage sections. Card titles
+            // are h3/h4 inside each card; treating them as section headings
+            // closed the section after the first card (1-entry bug).
+            if (tag in listOf("h1", "h2")) {
                 val headingText = element.text().trim()
                 if (headingText.isNotEmpty()) {
                     inSection = headingText.contains(headingNeedle)
@@ -329,6 +332,10 @@ object WitAnimeParser {
         val tokens = q.split(' ').filter { it.length >= 2 }
         return tokens.isNotEmpty() && tokens.all { title.contains(it) || slug.contains(it) }
     }
+
+    /** All cards from the confirmed /search?q= results page. */
+    fun parseSearchPage(doc: Document, baseUrl: String): List<AnimeEntry> =
+        entriesFromAnchors(doc.select("a[href]"), baseUrl, watchToAnime = false)
 
     /** Parse a candidate search response; only query-matching results count. */
     fun parseSearchResults(doc: Document, baseUrl: String, query: String): List<AnimeEntry> {
@@ -558,30 +565,110 @@ object WitAnimeParser {
         }.sortedByDescending { it.quality ?: 0 }
     }
 
-    private fun embedCandidates(doc: Document, baseUrl: String): List<Pair<String, String>> {
+    private fun decodeMaybeBase64(value: String): String? {
+        val clean = value.trim()
+        if (clean.length < 16 || clean.length % 4 != 0) return null
+        if (!clean.matches(Regex("[A-Za-z0-9+/=_-]+"))) return null
+        return try {
+            val decoded = String(
+                java.util.Base64.getMimeDecoder().decode(clean.replace('-', '+').replace('_', '/')),
+                Charsets.UTF_8,
+            )
+            decoded.takeIf { it.contains("http") }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun urlsInText(text: String): List<String> {
+        val unescaped = text.replace("\\/", "/").replace("&amp;", "&")
+        return Regex("""https?://[^\s"'<>\\]+""").findAll(unescaped)
+            .map { cleanStreamUrl(it.value) }
+            .toList()
+    }
+
+    private fun isPlausibleEmbed(url: String, baseUrl: String): Boolean {
+        val lower = url.lowercase()
+        if (lower.contains(".m3u8") || lower.contains(".mp4") || lower.contains(".mkv")) return false
+        if (lower.contains(".jpg") || lower.contains(".png") || lower.contains(".webp") ||
+            lower.contains(".gif") || lower.contains(".svg") || lower.contains(".css") ||
+            lower.contains(".js") || lower.contains(".woff")
+        ) return false
+        val host = try { URI(url).host.orEmpty().lowercase() } catch (e: Exception) { "" }
+        val baseHost = try { URI(baseUrl).host.orEmpty().lowercase() } catch (e: Exception) { "" }
+        if (host.isBlank()) return false
+        if (host == baseHost || host.endsWith(".$baseHost")) {
+            // Same-site player/embed endpoints are plausible; normal pages are not.
+            return listOf("/embed", "/player", "/stream", "/video", "/watch/").any { lower.contains(it) } &&
+                !watchPathRegex.containsMatchIn(pathOf(url)) && !watchMoviePathRegex.containsMatchIn(pathOf(url))
+        }
+        val blocked = listOf(
+            "google", "facebook", "twitter", "x.com", "instagram", "telegram",
+            "whatsapp", "a-ads", "doubleclick", "googlesyndication", "cloudflare",
+            "w3.org", "schema.org", "gravatar", "youtube.com/channel", "discord",
+        )
+        if (blocked.any { host.contains(it) || lower.contains(it) }) return false
+        return true
+    }
+
+    fun embedCandidates(doc: Document, baseUrl: String): List<Pair<String, String>> {
         // (url, nearby label text)
         val result = LinkedHashMap<String, String>()
-        val selectors = listOf(
-            "iframe[src]", "iframe[data-src]", "embed[src]",
-            "[data-embed]", "[data-url]", "[data-video]", "[data-file]", "[data-server]",
-        )
-        for (selector in selectors) {
-            for (element in doc.select(selector)) {
-                for (attr in listOf("src", "data-src", "data-embed", "data-url", "data-video", "data-file", "data-server")) {
-                    val value = element.attr(attr).trim()
-                    if (value.isBlank()) continue
-                    val decoded = try {
-                        URLDecoder.decode(value, "UTF-8")
-                    } catch (e: Exception) {
-                        value
-                    }
-                    if (!decoded.startsWith("http") && !decoded.startsWith("/") && !decoded.startsWith("//")) continue
-                    if (decoded.contains(".m3u8", true) || decoded.contains(".mp4", true)) continue
-                    val url = absoluteUrl(decoded, baseUrl)
-                    val label = element.attr("title").ifBlank {
-                        element.parent()?.text()?.trim()?.take(60).orEmpty()
-                    }
-                    result.putIfAbsent(url, label)
+        fun add(raw: String, label: String) {
+            val decoded = try {
+                URLDecoder.decode(raw.trim(), "UTF-8")
+            } catch (e: Exception) {
+                raw.trim()
+            }
+            val candidates = mutableListOf(decoded)
+            decodeMaybeBase64(decoded)?.let { candidates.addAll(urlsInText(it)) }
+            candidates.addAll(urlsInText(decoded))
+            for (candidate in candidates) {
+                val value = when {
+                    candidate.startsWith("//") -> "https:$candidate"
+                    candidate.startsWith("/") -> absoluteUrl(candidate, baseUrl)
+                    candidate.startsWith("http") -> candidate
+                    else -> continue
+                }
+                if (isPlausibleEmbed(value, baseUrl)) {
+                    result.putIfAbsent(value, label)
+                }
+            }
+        }
+        // Any element/attribute: server buttons on Arabic sites commonly use
+        // data-link, data-embed-url, onclick, value, data-id+url, etc.
+        for (element in doc.allElements) {
+            val label = element.attr("title").ifBlank {
+                element.ownText().trim().take(60)
+            }.ifBlank {
+                element.parent()?.ownText()?.trim()?.take(60).orEmpty()
+            }
+            for (attr in element.attributes()) {
+                val key = attr.key.lowercase()
+                if (key == "class" || key == "style" || key == "alt") continue
+                val value = attr.value.trim()
+                if (value.isBlank()) continue
+                if (value.contains("http") || value.startsWith("//") ||
+                    key.startsWith("data-") || key == "onclick" || key == "value" ||
+                    key == "src" || key == "href" || key == "action"
+                ) {
+                    add(value, label)
+                }
+            }
+        }
+        // URLs embedded in scripts / JSON blobs (server lists load dynamically).
+        for (script in doc.select("script")) {
+            for (url in urlsInText(script.html())) {
+                if (isPlausibleEmbed(url, baseUrl)) {
+                    result.putIfAbsent(url, "")
+                }
+            }
+            // Escaped iframe markup inside JSON strings.
+            val unescaped = script.html().replace("\\u003c", "<").replace("\\u003e", ">")
+                .replace("\\\"", "\"").replace("\\/", "/")
+            for (url in urlsInText(unescaped)) {
+                if (isPlausibleEmbed(url, baseUrl)) {
+                    result.putIfAbsent(url, "")
                 }
             }
         }

@@ -7,8 +7,8 @@ plugins {
 // versionName format for Aniyomi extensions-lib 16: "16.<patch>".
 // versionCode must increase by 1 on every published update and must
 // stay consistent with the generated repository index.
-val extVersionName = "16.1"
-val extVersionCode = 1
+val extVersionName = "16.2"
+val extVersionCode = 2
 
 android {
     namespace = "eu.kanade.tachiyomi.animeextension.ar.midowitanime"

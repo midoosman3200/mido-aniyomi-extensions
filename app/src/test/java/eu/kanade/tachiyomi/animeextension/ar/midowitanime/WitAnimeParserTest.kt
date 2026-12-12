@@ -18,28 +18,28 @@ class WitAnimeParserTest {
         <div class="hero">
           <a href="/anime/hero-show"><img src="https://images.witanime.site/banners/hero.jpg" alt="Hero Show"></a>
         </div>
-        <h2>الأكثر مشاهدة / حلقات</h2>
+        <h1>الأكثر مشاهدة</h1>
         <div>
           <a href="/watch/one-piece/1180"><img src="https://images.witanime.site/posters/one-piece.jpg" alt="One Piece">One Piece الحلقة 1180</a>
           <a href="/watch/naruto/220"><img src="https://images.witanime.site/posters/naruto.jpg" alt="Naruto">Naruto الحلقة 220</a>
         </div>
-        <h2>أحدث الحلقات</h2>
+        <h1>أحدث الحلقات</h1>
         <div>
-          <a href="/watch/one-piece/1180"><img src="https://images.witanime.site/posters/one-piece.jpg" alt="One Piece">1 One Piece الحلقة 1180 9.10</a>
-          <a href="/watch/jujutsu-kaisen/47"><img src="https://images.witanime.site/posters/jjk.jpg" alt="Jujutsu Kaisen">Jujutsu Kaisen الحلقة 47</a>
+          <a href="/watch/one-piece/1180"><img src="https://images.witanime.site/posters/one-piece.jpg" alt="One Piece"><h3>One Piece</h3>1 One Piece الحلقة 1180 9.10</a>
+          <a href="/watch/jujutsu-kaisen/47"><img src="https://images.witanime.site/posters/jjk.jpg" alt="Jujutsu Kaisen"><h3>Jujutsu Kaisen</h3>Jujutsu Kaisen الحلقة 47</a>
           <a href="/watch/one-piece/1179"><img src="https://images.witanime.site/posters/one-piece.jpg" alt="One Piece">One Piece الحلقة 1179</a>
         </div>
-        <h2>أحدث الأفلام</h2>
+        <h1>أحدث الأفلام</h1>
         <div>
           <a href="/movie/some-movie"><img src="https://images.witanime.site/posters/movie.jpg" alt="Some Movie">Some Movie</a>
         </div>
-        <h2>أكثر الأنميات مشاهدة / كل الأوقات</h2>
+        <h1>أكثر الأنميات مشاهدة</h1>
         <div>
-          <a href="/anime/one-piece"><img src="https://images.witanime.site/posters/one-piece.jpg" alt="One Piece">1 One Piece 9.10</a>
-          <a href="/anime/naruto"><img src="https://images.witanime.site/banners/naruto-wide.jpg" alt="Naruto">2 Naruto 8.50</a>
-          <a href="/anime/bleach"><img data-src="https://images.witanime.site/posters/bleach.jpg" alt="Bleach">3 Bleach</a>
+          <a href="/anime/one-piece"><img src="https://images.witanime.site/posters/one-piece.jpg" alt="One Piece"><h3>One Piece</h3>1 One Piece 9.10</a>
+          <a href="/anime/naruto"><img src="https://images.witanime.site/banners/naruto-wide.jpg" alt="Naruto"><h3>Naruto</h3>2 Naruto 8.50</a>
+          <a href="/anime/bleach"><img data-src="https://images.witanime.site/posters/bleach.jpg" alt="Bleach"><h3>Bleach</h3>3 Bleach</a>
         </div>
-        <h2>أكثر الأفلام مشاهدة</h2>
+        <h1>أكثر الأفلام مشاهدة</h1>
         <div>
           <a href="/movie/popular-movie"><img src="https://images.witanime.site/posters/pm.jpg" alt="Popular Movie">Popular Movie</a>
         </div>
@@ -242,5 +242,43 @@ class WitAnimeParserTest {
             WitAnimeParser.acceptableCover("https://images.witanime.site/posters/x.jpg"),
         )
         assertNull(WitAnimeParser.acceptableCover(null))
+    }
+
+    @Test
+    fun `search page returns all result cards including movies`() {
+        val html = """
+            <html><body><h1>بحث: one piece</h1>
+            <a href="/anime/one-piece"><img src="https://images.witanime.site/posters/op.jpg" alt="One Piece"><h3>One Piece</h3>TV One Piece 1999 9.1</a>
+            <a href="/movie/one-piece-film-red"><img src="https://images.witanime.site/posters/red.jpg" alt="One Piece Film Red"><h3>One Piece Film Red</h3>فيلم 2022 8.1</a>
+            </body></html>
+        """.trimIndent()
+        val results = WitAnimeParser.parseSearchPage(doc(html), base)
+        assertEquals(listOf("/anime/one-piece", "/movie/one-piece-film-red"), results.map { it.url })
+    }
+
+    @Test
+    fun `watch page finds servers in buttons onclick base64 and script json`() {
+        val b64 = java.util.Base64.getEncoder()
+            .encodeToString("https://vidhost.example/embed/xyz789".toByteArray())
+        val html = """
+            <html><body>
+            <h1>One Piece الحلقة 1180</h1>
+            <button data-link="https://streamwish.example/e/abc" >سيرفر 1</button>
+            <button onclick="playVideo('https://dood.example/e/def456')">سيرفر 2</button>
+            <div data-embed-url="$b64">سيرفر 3</div>
+            <script>
+              window.__servers = [{"name":"S4","url":"https:\/\/filemoon.example\/e\/ghi789"}];
+            </script>
+            <a href="https://facebook.com/witanime">فيسبوك</a>
+            <img src="https://images.witanime.site/posters/op.jpg">
+            </body></html>
+        """.trimIndent()
+        val hosters = WitAnimeParser.parseHosters(doc(html), base, "$base/watch/one-piece/1180")
+        val urls = hosters.map { it.url }
+        assertTrue(urls.contains("https://streamwish.example/e/abc"))
+        assertTrue(urls.contains("https://dood.example/e/def456"))
+        assertTrue(urls.contains("https://vidhost.example/embed/xyz789"))
+        assertTrue(urls.contains("https://filemoon.example/e/ghi789"))
+        assertFalse(urls.any { it.contains("facebook") || it.contains("images.witanime") })
     }
 }

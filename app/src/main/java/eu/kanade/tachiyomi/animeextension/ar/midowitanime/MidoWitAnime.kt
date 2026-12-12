@@ -123,8 +123,8 @@ class MidoWitAnime : AnimeHttpSource() {
         return if (query.isBlank()) {
             GET(browseUrl(page), headers)
         } else {
-            // Placeholder candidate; getSearchAnime does the real work.
-            GET("$baseUrl/?s=${URLEncoder.encode(query, "UTF-8")}", headers)
+            GET("$baseUrl/search?q=${URLEncoder.encode(query, "UTF-8")}" +
+                if (page > 1) "&page=$page" else "", headers)
         }
     }
 
@@ -141,9 +141,27 @@ class MidoWitAnime : AnimeHttpSource() {
         filters: AnimeFilterList,
     ): AnimesPage {
         if (query.isBlank()) return super.getSearchAnime(page, query, filters)
+        // Confirmed live: /search?q=<query> returns matching anime/movie
+        // cards (paginated). Trust the site's own relevance ordering;
+        // do not filter by title, Arabic queries match English titles.
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val url = "$baseUrl/search?q=$encoded" + if (page > 1) "&page=$page" else ""
+        val entries = try {
+            client.newCall(GET(url, headers)).await().use { response ->
+                if (!response.isSuccessful) {
+                    emptyList()
+                } else {
+                    WitAnimeParser.parseSearchPage(document(response), baseUrl)
+                }
+            }
+        } catch (e: Exception) {
+            emptyList()
+        }
+        if (entries.isNotEmpty()) {
+            return AnimesPage(entries.map { it.toSAnime() }, entries.size >= 20)
+        }
         if (page > 1) return AnimesPage(emptyList(), false)
-
-        // (a) Direct slug guess.
+        // Fallback: direct slug guess.
         val slug = WitAnimeParser.slugify(query)
         if (slug.isNotBlank()) {
             for (prefix in listOf("anime", "movie")) {
@@ -151,35 +169,6 @@ class MidoWitAnime : AnimeHttpSource() {
                 if (entry != null) return AnimesPage(listOf(entry.toSAnime()), false)
             }
         }
-
-        // (b) Candidate search endpoints, verified by matching results.
-        val encoded = URLEncoder.encode(query, "UTF-8")
-        val candidates = listOf(
-            "$baseUrl/?s=$encoded",
-            "$baseUrl/search?q=$encoded",
-            "$baseUrl/search?query=$encoded",
-            "$baseUrl/browse?search=$encoded",
-            "$baseUrl/browse?q=$encoded",
-            "$baseUrl/anime?search=$encoded",
-        )
-        for (url in candidates) {
-            val entries = try {
-                client.newCall(GET(url, headers)).await().use { response ->
-                    if (!response.isSuccessful) {
-                        emptyList()
-                    } else {
-                        WitAnimeParser.parseSearchResults(document(response), baseUrl, query)
-                    }
-                }
-            } catch (e: Exception) {
-                emptyList()
-            }
-            if (entries.isNotEmpty()) {
-                return AnimesPage(entries.map { it.toSAnime() }, false)
-            }
-        }
-
-        // Nothing verified: return empty rather than unrelated results.
         return AnimesPage(emptyList(), false)
     }
 
@@ -263,20 +252,80 @@ class MidoWitAnime : AnimeHttpSource() {
     override fun hosterListParse(response: Response): List<Hoster> {
         val watchUrl = response.request.url.toString()
         val entries = WitAnimeParser.parseHosters(document(response), baseUrl, watchUrl)
-        if (entries.isEmpty()) {
+        // Resolve lazy embeds eagerly (including one nested iframe level)
+        // so the app never shows hosters with no videos. Keep unresolved
+        // lazy hosters only if nothing resolved at all.
+        val resolved = mutableListOf<Hoster>()
+        val unresolved = mutableListOf<Hoster>()
+        for (entry in entries) {
+            if (!entry.lazy && entry.streams.isNotEmpty()) {
+                resolved.add(
+                    Hoster(
+                        hosterUrl = entry.url,
+                        hosterName = entry.name,
+                        videoList = entry.streams.map { it.toVideo() },
+                        lazy = false,
+                    ),
+                )
+                continue
+            }
+            val streams = resolveEmbedStreams(entry.url, watchUrl, depth = 0)
+            if (streams.isNotEmpty()) {
+                resolved.add(
+                    Hoster(
+                        hosterUrl = entry.url,
+                        hosterName = entry.name,
+                        videoList = streams.map { it.toVideo() },
+                        lazy = false,
+                    ),
+                )
+            } else {
+                unresolved.add(
+                    Hoster(
+                        hosterUrl = entry.url,
+                        hosterName = entry.name,
+                        videoList = emptyList(),
+                        lazy = true,
+                    ),
+                )
+            }
+        }
+        val result = if (resolved.isNotEmpty()) resolved else unresolved
+        if (result.isEmpty()) {
             throw Exception(
                 "لم يتم العثور على سيرفرات مشاهدة في صفحة الحلقة. " +
                     "قد يكون الموقع غيّر طريقة تحميل السيرفرات، وتحتاج الإضافة إلى تحديث.",
             )
         }
-        return entries.map { entry ->
-            Hoster(
-                hosterUrl = entry.url,
-                hosterName = entry.name,
-                videoList = entry.streams.map { it.toVideo() },
-                lazy = entry.lazy,
-            )
+        return result
+    }
+
+    private fun resolveEmbedStreams(
+        embedUrl: String,
+        referer: String,
+        depth: Int,
+    ): List<WitAnimeParser.StreamEntry> {
+        if (depth > 2) return emptyList()
+        val embedHeaders = Headers.Builder()
+            .add("Referer", referer)
+            .add("User-Agent", headers["User-Agent"] ?: "Mozilla/5.0")
+            .build()
+        val doc = try {
+            client.newCall(GET(embedUrl, embedHeaders)).execute().use { response ->
+                if (!response.isSuccessful) return emptyList()
+                document(response)
+            }
+        } catch (e: Exception) {
+            return emptyList()
         }
+        val streams = WitAnimeParser.parseStreams(doc, embedUrl)
+        if (streams.isNotEmpty()) return streams
+        for ((nestedUrl, _) in WitAnimeParser.embedCandidates(doc, embedUrl)) {
+            if (nestedUrl == embedUrl) continue
+            val nested = resolveEmbedStreams(nestedUrl, embedUrl, depth + 1)
+            if (nested.isNotEmpty()) return nested
+        }
+        return emptyList()
     }
 
     override fun videoListRequest(hoster: Hoster): Request =
