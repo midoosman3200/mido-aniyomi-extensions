@@ -16,4 +16,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "mido-aniyomi-extensions"
-include(":app")
+include(":app", ":app-anime3rb", ":app-anime4up")

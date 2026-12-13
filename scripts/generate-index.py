@@ -9,8 +9,8 @@ Usage:
     python3 scripts/generate-index.py [--apk-dir DIR] [--out-dir DIR]
 
 Defaults: --apk-dir repo/apk --out-dir repo
-Expected APK name: aniyomi-ar.midowitanime-v<versionName>.apk
-Expected icon:     <out-dir>/icon/eu.kanade.tachiyomi.animeextension.ar.midowitanime.png
+Expected APK names: aniyomi-ar.<slug>-v<versionName>.apk for each extension
+Expected icons:     <out-dir>/icon/<package>.png for each extension
                    (copied by the workflow; referenced in the index)
 """
 
@@ -22,11 +22,21 @@ import re
 import struct
 import sys
 
-EXT_NAME = "Aniyomi: Mido Wit Anime"
-SOURCE_NAME = "Mido Wit Anime"
-PKG = "eu.kanade.tachiyomi.animeextension.ar.midowitanime"
 LANG = "ar"
 VERSION_ID = 1  # AnimeHttpSource.versionId default
+
+# (ext name, source name, package, apk slug, build file, baseUrl)
+EXTENSIONS = [
+    ("Aniyomi: Mido Wit Anime", "Mido Wit Anime",
+     "eu.kanade.tachiyomi.animeextension.ar.midowitanime", "midowitanime",
+     "app/build.gradle.kts", "https://witanime.site"),
+    ("Aniyomi: Mido Anime3rb", "Mido Anime3rb",
+     "eu.kanade.tachiyomi.animeextension.ar.midoanime3rb", "midoanime3rb",
+     "app-anime3rb/build.gradle.kts", "https://anime3rb.com"),
+    ("Aniyomi: Mido Anime4Up", "Mido Anime4Up",
+     "eu.kanade.tachiyomi.animeextension.ar.midoanime4up", "midoanime4up",
+     "app-anime4up/build.gradle.kts", "https://anime4up.bond"),
+]
 
 
 def read_versions(build_file):
@@ -52,36 +62,35 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--apk-dir", default="repo/apk")
     parser.add_argument("--out-dir", default="repo")
-    parser.add_argument("--build-file", default="app/build.gradle.kts")
     args = parser.parse_args()
 
-    version_name, version_code = read_versions(args.build_file)
-    apk_name = f"aniyomi-ar.midowitanime-v{version_name}.apk"
-    apk_path = os.path.join(args.apk_dir, apk_name)
-    if not os.path.isfile(apk_path):
-        sys.exit(f"APK not found: {apk_path} (expected name for version {version_name})")
-
-    entry = {
-        "name": EXT_NAME,
-        "pkg": PKG,
-        "apk": apk_name,
-        "lang": LANG,
-        "code": version_code,
-        "version": version_name,
-        "nsfw": 0,
-        "torrent": 0,
-        "sources": [
-            {
-                "name": SOURCE_NAME,
-                "lang": LANG,
-                "id": source_id(SOURCE_NAME, LANG, VERSION_ID),
-                "baseUrl": "https://witanime.site",
-            }
-        ],
-    }
+    index = []
+    for ext_name, source_name, pkg, slug, build_file, base_url in EXTENSIONS:
+        version_name, version_code = read_versions(build_file)
+        apk_name = f"aniyomi-ar.{slug}-v{version_name}.apk"
+        apk_path = os.path.join(args.apk_dir, apk_name)
+        if not os.path.isfile(apk_path):
+            sys.exit(f"APK not found: {apk_path} (expected name for version {version_name})")
+        index.append({
+            "name": ext_name,
+            "pkg": pkg,
+            "apk": apk_name,
+            "lang": LANG,
+            "code": version_code,
+            "version": version_name,
+            "nsfw": 0,
+            "torrent": 0,
+            "sources": [
+                {
+                    "name": source_name,
+                    "lang": LANG,
+                    "id": source_id(source_name, LANG, VERSION_ID),
+                    "baseUrl": base_url,
+                }
+            ],
+        })
 
     os.makedirs(args.out_dir, exist_ok=True)
-    index = [entry]
     with open(os.path.join(args.out_dir, "index.json"), "w", encoding="utf-8") as f:
         json.dump(index, f, ensure_ascii=False, indent=2)
         f.write("\n")
@@ -102,9 +111,10 @@ def main():
         json.dump(repo_meta, f, ensure_ascii=False, indent=2)
         f.write("\n")
 
-    print(f"Wrote index for {EXT_NAME} v{version_name} (code {version_code})")
-    print(f"APK: {apk_name}")
-    print(f"Source id: {entry['sources'][0]['id']}")
+    for entry in index:
+        print(f"Wrote index for {entry['name']} v{entry['version']} (code {entry['code']})")
+        print(f"APK: {entry['apk']}")
+        print(f"Source id: {entry['sources'][0]['id']}")
 
 
 if __name__ == "__main__":
