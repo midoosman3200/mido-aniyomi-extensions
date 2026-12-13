@@ -1,0 +1,56 @@
+[
+  {
+    "name": "Aniyomi: Mido Wit Anime",
+    "pkg": "eu.kanade.tachiyomi.animeextension.ar.midowitanime",
+    "apk": "aniyomi-ar.midowitanime-v16.4.apk",
+    "lang": "ar",
+    "code": 4,
+    "version": "16.4",
+    "nsfw": 0,
+    "torrent": 0,
+    "sources": [
+      {
+        "name": "Mido Wit Anime",
+        "lang": "ar",
+        "id": "4313717998288031140",
+        "baseUrl": "https://witanime.site"
+      }
+    ]
+  },
+  {
+    "name": "Aniyomi: Mido Anime3rb",
+    "pkg": "eu.kanade.tachiyomi.animeextension.ar.midoanime3rb",
+    "apk": "aniyomi-ar.midoanime3rb-v16.1.apk",
+    "lang": "ar",
+    "code": 1,
+    "version": "16.1",
+    "nsfw": 0,
+    "torrent": 0,
+    "sources": [
+      {
+        "name": "Mido Anime3rb",
+        "lang": "ar",
+        "id": "614825569640020957",
+        "baseUrl": "https://anime3rb.com"
+      }
+    ]
+  },
+  {
+    "name": "Aniyomi: Mido Anime4Up",
+    "pkg": "eu.kanade.tachiyomi.animeextension.ar.midoanime4up",
+    "apk": "aniyomi-ar.midoanime4up-v16.1.apk",
+    "lang": "ar",
+    "code": 1,
+    "version": "16.1",
+    "nsfw": 0,
+    "torrent": 0,
+    "sources": [
+      {
+        "name": "Mido Anime4Up",
+        "lang": "ar",
+        "id": "6870947391574398538",
+        "baseUrl": "https://anime4up.bond"
+      }
+    ]
+  }
+]
